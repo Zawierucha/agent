@@ -32,3 +32,6 @@ Thumbs.db
 /data/*
 !/data/schema.sql
 !/data/anndata_schema.json
+
+#hermes tmp
+.pt*/

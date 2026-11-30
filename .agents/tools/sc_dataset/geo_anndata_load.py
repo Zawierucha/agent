@@ -112,7 +112,7 @@ def catalog_snapshot(db_path: Path, gse: str) -> tuple[str | None, dict[str, dic
         rows = con.execute("""
             SELECT s.gsm_id, s.organism, s.patient_id, s.timepoint, s.timepoint_value,
                    m.disease, m.tissue, m.cell_type,
-                   q.qualification, q.disease_status, q.tissue_source
+                   q.qualification, q.disease_status, q.tissue_source, s.title
             FROM geo_samples s
             LEFT JOIN geo_sample_metadata m USING (gsm_id)
             LEFT JOIN geo_sample_qualification q USING (gsm_id)
@@ -127,7 +127,7 @@ def catalog_snapshot(db_path: Path, gse: str) -> tuple[str | None, dict[str, dic
             "gsm_id": gsm, "organism": row[1], "patient_id": row[2],
             "timepoint": row[3], "timepoint_value": row[4], "disease": row[5],
             "tissue": row[6], "cell_type": row[7], "qualification": row[8],
-            "disease_status": row[9], "tissue_source": row[10],
+            "disease_status": row[9], "tissue_source": row[10], "title": row[11],
         }
     return (str(q[0]).lower() if q else None), samples, {gsm: row["qualification"] or "uncertain" for gsm, row in samples.items()}
 
