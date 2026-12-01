@@ -96,3 +96,14 @@ def test_frozen_boundaries_stated() -> None:
     assert "do not change qualification" in body or "not biological qualification" in body
     assert "never alter matrix semantics" in body, "no semantic forcing allowed"
     assert "contract" in body and "anndata_schema.json" in text
+
+
+def test_skill_airr_external_workflow_rule() -> None:
+    """Contract: AIRR/clonotype files must be classified external_workflow_required,
+    never re-run through the missing-adapter procedure (GSE301689 TCR precedent)."""
+    fm, text = _skill()
+    body = text.lower()
+    assert "airr" in body, "skill must name the AIRR/clonotype non-expression class"
+    assert "external_workflow_required" in body
+    assert "do not route them through the" in body.replace("\u2019", "'"), (
+        "skill must forbid missing-adapter retries for external-workflow files")

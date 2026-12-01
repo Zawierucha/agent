@@ -1,7 +1,10 @@
 ---
 name: sc-dataset-anndata-ingestion
-version: 0.5.0
+version: 0.6.2
 description: Actively convert downloaded GEO supplementary files into validated AnnData .h5ad objects; build or extend generic adapters and resolve GSM mappings until every included GSM is loaded or exhausted with recorded evidence.
+author: Piotr Zawierucha, Hermes Agent
+license: MIT
+platforms: [linux]
 metadata:
   hermes:
     tags: [geo, anndata, data-ingestion, sc-rna-seq, adapters, h5ad]
@@ -92,8 +95,13 @@ synthetic non-accession fixtures — before it is claimed to cover the family.
 
 Formats outside expression ingestion stay out of scope but never end the
 run: FASTQ requires a declared upstream quantification workflow; RDS/RData
-requires a declared R conversion workflow; both are recorded per file while
-the remaining files of the dataset continue. Unknown HDF5 internals and
+requires a declared R conversion workflow; AIRR-rearrangement/clonotype
+tables (TCR/BCR repertoire outputs, e.g. `*_airr_rearrangement.tsv.gz`,
+`*_clonotypes.csv.gz`) are non-expression by format and require a declared
+immune-profiling workflow. Record such files and their GSMs once as
+`external_workflow_required` in the end record; do NOT route them through the
+missing-adapter procedure or any expression conversion attempt, while the
+remaining files of the dataset continue. Unknown HDF5 internals and
 multimodal files without clear feature typing go through the
 missing-adapter procedure and the mapping-evidence search first. Office
 containers (XLSX), Loom, and similar documented container formats are
@@ -241,6 +249,16 @@ it.
 - Individual files and GSMs have separate statuses. A failure for one source must not erase successful outputs or decisions for other samples.
 - Per-file status aggregates the whole run's attempt history: a path that failed then succeeded across resumed iterations is `partial`, and earlier `success` file rows must survive later iterations untouched.
 
+## Companion stages (pipeline loop)
+
+`sc-dataset-pipeline` steps 15-19 make ingestion a reviewed loop: the
+independent read-only auditor `.agents/tools/sc_dataset/geo_anndata_audit.py`
+(h5py-structural per-GSM verification against `data/anndata_schema.json`,
+manifest integrity, report cross-check, fail-closed partition) gates stage
+closure, and `sc-dataset-anndata-ingestion-review` adjudicates every
+unresolved item with a root-cause taxonomy before any controlled fix is
+attempted. This skill's DoD is unchanged; the audit defines when it is met.
+
 ## Boundaries
 
 - Do not change the canonical schema while building a dataset. A contract change requires an explicit project-wide revision.
@@ -248,4 +266,5 @@ it.
 - Unknown matrix semantics are acceptable for ingestion when values can be faithfully represented; retain `unknown` and do not run normalization.
 - FASTQ and non-expression inputs cannot be converted into expression matrices without a declared upstream quantification workflow. Record them as requiring that workflow or manual review.
 - Never alter matrix semantics, transpose by guess, or reshape identifiers to force a successful conversion; a faithful unresolved record beats a plausible file.
+- A source that maps cleanly but breaks the value admission rules (non-numeric or empty cells inside the expression block, label overflow into value cells, non-integer values in a file claiming counts) is recorded unresolved with per-file content-violation counts; never zero-fill, truncate corrupt rows, or retype values to push it through (GSE140123 counts workbook: 16 overflow rows, 1.43% empty cells, 6.37% non-integers -> source_content_invalid).
 - This skill records technical importability, not biological qualification or readiness for downstream comparative analysis.

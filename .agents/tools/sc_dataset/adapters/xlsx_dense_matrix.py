@@ -1,19 +1,20 @@
 """Read XLSX dense matrices only when the header row ties every column back to a catalogued sample.
 
-Input contract: loose ``.xlsx`` workbooks holding one dense, feature-by-column
-table per worksheet.  The first non-empty row is the header: its first cell is
-the feature-label column name and its remaining string cells are column
-labels.  A column label maps to a GSM only through explicit catalog evidence:
-the label equals the GSM record's ``title`` (case-insensitive, after
-stripping surrounding whitespace) or equals the GSM identifier itself.
-Recognition criteria: every matrix column maps to a DISTINCT include-listed
-GSM and the file covers the whole include list; row labels are non-empty,
-unique feature identifiers and every data cell is a finite number.
+Input contract: loose ``.xlsx`` workbooks holding a dense, feature-by-column
+table per worksheet. The first non-empty row provides string column labels in
+all cells after the optional feature-label cell. Labels map by exact GSM/title
+match first, then by exact title tokens separated by underscore, slash, hyphen,
+period, or whitespace. Token mapping permits multiple columns per GSM
+only when every label maps to one GSM and the included GSM set is covered.
+Recognition criteria: row labels are non-empty, unique feature identifiers
+and every data cell is a finite number. A header may have a blank leading
+feature-label cell; the column labels establish orientation, never shape.
 Supported variants: single or multiple worksheets (first fully evidenced
-worksheet wins).  When several files in one series map to the same GSM set,
-the all-integer-valued file is preferred for loading and the other files are
-disclosed in ``uns.harmonization_notes`` as NOT-loaded alternative
-representations; they are never merged or averaged.
+worksheet wins). For identical mapped labels, a unique raw-counts filename
+(``counts`` or ``raw`` token) takes precedence over normalized filename
+(``tpm``, ``fpkm``, ``cpm``, or ``log`` token); otherwise existing integer
+value preference and ambiguity refusal apply. Alternatives are disclosed in
+``uns.harmonization_notes`` and are never merged or averaged.
 Output mapping: AnnData v1.1 canonical contract; orientation evidence is the
 header-to-GSM mapping itself (columns are cells, rows are features; no
 shape-based transposition).  Semantics evidence: all loaded values are
@@ -27,6 +28,8 @@ preference (zero or several all-integer files) yields no candidate.
 """
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +61,7 @@ def _integer_evidence(values: list[float]) -> bool:
 
 
 def _mapped_columns(context: AdapterContext, labels: list[str]) -> dict[str, str] | None:
-    """Return {label: gsm} only when the tie-back is complete, exact, and one-to-one."""
+    """Return {label: gsm} only when the exact-label tie-back is complete and one-to-one."""
     mapping: dict[str, str] = {}
     for label in labels:
         matches: set[str] = set()
@@ -79,6 +82,71 @@ def _mapped_columns(context: AdapterContext, labels: list[str]) -> dict[str, str
     return mapping
 
 
+def _token_mapped_columns(context: AdapterContext, labels: list[str]) -> dict[str, str] | None:
+    """Map composite labels by delimiter-separated exact title tokens."""
+    mapping: dict[str, str] = {}
+    for label in labels:
+        matches: set[str] = set()
+        for token in re.split(r"[_/.\-\s]+", label):
+            for gsm in context.include_gsms:
+                title = context.sample_metadata.get(gsm, {}).get("title")
+                if isinstance(title, str) and title.strip() and token.casefold() == title.strip().casefold():
+                    matches.add(gsm)
+        if len(matches) != 1:
+            return None
+        (gsm,) = matches
+        mapping[label] = gsm
+    if not mapping or set(mapping.values()) != set(context.include_gsms):
+        return None
+    return mapping
+
+
+def _complete_mapping(context: AdapterContext, labels: list[str]) -> dict[str, str] | None:
+    """Use the unchanged exact path first, then accept only a complete token mapping."""
+    exact = _mapped_columns(context, labels)
+    return exact if exact is not None else _token_mapped_columns(context, labels)
+
+
+def _filename_semantics(path: Path) -> str | None:
+    """Return explicit raw/normalized filename evidence, or None if ambiguous."""
+    tokens = {token.casefold() for token in re.split(r"[_/.\-\s]+", path.stem) if token}
+    raw = bool(tokens & {"counts", "raw"})
+    normalized = bool(tokens & {"tpm", "fpkm", "cpm", "log"})
+    if raw == normalized:
+        return None
+    return "raw" if raw else "normalized"
+
+
+def _probe_header(path: Path, context: AdapterContext) -> dict[str, Any] | None:
+    """Return complete header mapping evidence without interpreting matrix values."""
+    try:
+        workbook = load_workbook(path, data_only=True, read_only=True)
+    except Exception:  # noqa: BLE001 - an unreadable workbook is refused, not a crash
+        return None
+    try:
+        for sheet in workbook.worksheets:
+            rows = sheet.iter_rows(values_only=True)
+            header: list[Any] | None = None
+            for row in rows:
+                cells = list(row)
+                if any(_text(cell) is not None or _number(cell) is not None for cell in cells):
+                    header = cells
+                    break
+            if header is None:
+                continue
+            while header and _text(header[-1]) is None:
+                header.pop()
+            labels = [_text(cell) for cell in header[1:]]
+            if not labels or any(label is None for label in labels) or len(set(labels)) != len(labels):
+                continue
+            mapping = _complete_mapping(context, labels)
+            if mapping is not None:
+                return {"sheet": sheet.title, "labels": labels, "mapping": mapping, "path": path}
+    finally:
+        workbook.close()
+    return None
+
+
 def _probe(path: Path, context: AdapterContext) -> dict[str, Any] | None:
     """Read a workbook values-only and return the first fully evidenced worksheet."""
     try:
@@ -94,12 +162,14 @@ def _probe(path: Path, context: AdapterContext) -> dict[str, Any] | None:
                 if any(_text(cell) is not None or _number(cell) is not None for cell in cells):
                     header = cells
                     break
-            if header is None or _text(header[0]) is None:
+            if header is None:
                 continue
+            while header and _text(header[-1]) is None:
+                header.pop()
             labels = [_text(cell) for cell in header[1:]]
             if not labels or any(label is None for label in labels) or len(set(labels)) != len(labels):
                 continue
-            mapping = _mapped_columns(context, labels)
+            mapping = _complete_mapping(context, labels)
             if mapping is None:
                 continue
             features: list[str] = []
@@ -135,28 +205,61 @@ class XlsxDenseMatrixAdapter:
 
     def discover(self, context: AdapterContext) -> list[LoadCandidate]:
         probed: list[dict[str, Any]] = []
+        header_probed: list[dict[str, Any]] = []
         for path in sorted(context.supplementary_dir.rglob("*")):
             if not path.is_file() or path.suffix.lower() != SUPPORTED_SUFFIX or path.name.startswith(TEMP_PREFIX):
                 continue
+            header_evidence = _probe_header(path, context)
+            if header_evidence is not None:
+                header_probed.append(header_evidence)
             evidence = _probe(path, context)
             if evidence is not None:
                 probed.append(evidence)
-        if not probed:
+        if not probed and len(header_probed) < 2:
             return []
+        chosen_by_name = None
+        precedence_reason = None
+        precedence_pool = header_probed if len(header_probed) > 1 else probed
+        if len(precedence_pool) > 1 and all(item["mapping"] == precedence_pool[0]["mapping"] for item in precedence_pool):
+            semantic_files = [(item, _filename_semantics(item["path"])) for item in precedence_pool]
+            raw_files = [item for item, semantic in semantic_files if semantic == "raw"]
+            normalized_files = [item for item, semantic in semantic_files if semantic == "normalized"]
+            if (len(raw_files) == 1 and normalized_files
+                    and len(raw_files) + len(normalized_files) == len(precedence_pool)):
+                chosen_by_name = next(
+                    (item for item in probed if item["path"] == raw_files[0]["path"]), raw_files[0]
+                )
+                precedence_reason = (
+                    f"Selected {chosen_by_name['path'].name} over "
+                    f"{', '.join(item['path'].name for item in normalized_files)} "
+                    "by raw-counts filename evidence"
+                )
         integer_files = [item for item in probed if item["all_integer"]]
-        if len(probed) == 1:
+        if chosen_by_name is not None:
+            chosen = chosen_by_name
+            alternatives = [item for item in precedence_pool if item["path"] != chosen["path"]]
+        elif len(probed) == 1:
             chosen, alternatives = probed[0], []
         elif len(integer_files) == 1:
             chosen = integer_files[0]
             alternatives = [item for item in probed if item is not chosen]
         else:
             return []
-        candidates = []
+        chosen.setdefault("all_integer", False)
+        labels_by_gsm: dict[str, list[str]] = {}
         for label, gsm in chosen["mapping"].items():
-            components = {"sheet": chosen["sheet"], "column_label": label, "n_columns": len(chosen["labels"]),
+            labels_by_gsm.setdefault(gsm, []).append(label)
+        candidates = []
+        for gsm, gsm_labels in labels_by_gsm.items():
+            components = {"sheet": chosen["sheet"], "column_label": gsm_labels[0],
+                          "column_labels": json.dumps(gsm_labels), "n_columns": len(chosen["labels"]),
+                          "gsm_n_columns": len(gsm_labels),
                           "alternatives": sorted(str(item["path"].name) for item in alternatives)}
-            candidates.append(LoadCandidate(gsm, chosen["path"], str(chosen["path"].relative_to(context.supplementary_dir)),
-                                            "dense_matrix_xlsx_workbook", components))
+            warnings = [precedence_reason] if precedence_reason else []
+            candidates.append(LoadCandidate(
+                gsm, chosen["path"], str(chosen["path"].relative_to(context.supplementary_dir)),
+                "dense_matrix_xlsx_workbook", components, warnings=warnings,
+            ))
         return candidates
 
     @staticmethod
@@ -169,37 +272,43 @@ class XlsxDenseMatrixAdapter:
 
     def load(self, context: AdapterContext, candidate: LoadCandidate) -> ad.AnnData:
         evidence = _probe(candidate.source_path, context)
-        label = candidate.components["column_label"]
-        if (evidence is None or evidence["sheet"] != candidate.components["sheet"]
-                or evidence["mapping"].get(label) != candidate.gsm_id):
-            raise ValueError("XLSX header no longer ties the candidate column to this sample record")
-        features = evidence["features"]
-        values = evidence["columns"][label]
-        integer_counts = _integer_evidence(values)
-        array = np.asarray(values, dtype=np.float64)
-        nz = np.flatnonzero(array)
-        if nz.size:
-            x = sparse.coo_matrix((array[nz].astype(np.float32), (np.zeros(nz.size, dtype=np.int32), nz.astype(np.int32))),
-                                  shape=(1, len(features))).tocsr().astype(np.float32)
+        labels = json.loads(candidate.components.get(
+            "column_labels", json.dumps([candidate.components["column_label"]])
+        ))
+        if evidence is not None:
+            if (evidence["sheet"] != candidate.components["sheet"]
+                    or any(evidence["mapping"].get(label) != candidate.gsm_id for label in labels)):
+                raise ValueError("XLSX header no longer ties the candidate columns to this sample record")
+            features = evidence["features"]
+            values_by_label = [evidence["columns"][label] for label in labels]
+            integer_counts = all(_integer_evidence(values) for values in values_by_label)
+            array = np.asarray(values_by_label, dtype=np.float32)
+            x = sparse.csr_matrix(array, dtype=np.float32)
         else:
-            x = sparse.csr_matrix((1, len(features)), dtype=np.float32)
+            header_evidence = _probe_header(candidate.source_path, context)
+            if (header_evidence is None or header_evidence["sheet"] != candidate.components["sheet"]
+                    or any(header_evidence["mapping"].get(label) != candidate.gsm_id for label in labels)):
+                raise ValueError("XLSX header no longer ties the candidate columns to this sample record")
+            raise ValueError("XLSX matrix values do not satisfy the dense matrix contract")
         sample = context.sample_metadata.get(candidate.gsm_id, {})
         contract = context.canonical_schema["anndata_contract"]
-        source_barcode = f"{candidate.gsm_id}:{label}"
+        source_barcodes = [f"{candidate.gsm_id}:{item}" for item in labels]
+        n_cells = len(labels)
         obs_values = {
-            "sample_id": [candidate.gsm_id], "source_barcode": [source_barcode],
-            "donor_id": [sample.get("patient_id") or pd.NA],
-            "organism": [sample.get("organism") or pd.NA],
-            "tissue": [sample.get("tissue") or sample.get("tissue_source") or pd.NA],
-            "cell_type": [pd.NA], "disease": [sample.get("disease") or sample.get("disease_status") or pd.NA],
-            "condition": [sample.get("disease_status") or pd.NA], "assay": [pd.NA],
-            "modality": [pd.NA],
-            "timepoint": [sample.get("timepoint") or sample.get("timepoint_value") or pd.NA],
-            "source_accession": [context.gse_id], "n_counts": [pd.NA],
-            "n_features": [pd.NA], "percent_mito": [pd.NA],
+            "sample_id": [candidate.gsm_id] * n_cells, "source_barcode": source_barcodes,
+            "donor_id": [sample.get("patient_id") or pd.NA] * n_cells,
+            "organism": [sample.get("organism") or pd.NA] * n_cells,
+            "tissue": [sample.get("tissue") or sample.get("tissue_source") or pd.NA] * n_cells,
+            "cell_type": [pd.NA] * n_cells,
+            "disease": [sample.get("disease") or sample.get("disease_status") or pd.NA] * n_cells,
+            "condition": [sample.get("disease_status") or pd.NA] * n_cells, "assay": [pd.NA] * n_cells,
+            "modality": [pd.NA] * n_cells,
+            "timepoint": [sample.get("timepoint") or sample.get("timepoint_value") or pd.NA] * n_cells,
+            "source_accession": [context.gse_id] * n_cells, "n_counts": [pd.NA] * n_cells,
+            "n_features": [pd.NA] * n_cells, "percent_mito": [pd.NA] * n_cells,
         }
-        obs = self._frame(1, obs_values, contract["obs"])
-        obs.index = pd.Index([source_barcode], name="cell_id")
+        obs = self._frame(n_cells, obs_values, contract["obs"])
+        obs.index = pd.Index(source_barcodes, name="cell_id")
         var = self._frame(len(features), {"feature_name": features,
                                           "feature_type": [pd.NA] * len(features),
                                           "genome_build": [pd.NA] * len(features)}, contract["var"])

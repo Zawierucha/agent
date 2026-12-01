@@ -1,7 +1,7 @@
 ---
 name: sc-dataset-pipeline
 description: Run the gated GEO pipeline - search to sealed registration.
-version: 0.1.0
+version: 0.2.0
 author: Piotr Zawierucha, Hermes Agent
 license: MIT
 platforms: [linux]
@@ -20,7 +20,7 @@ GATES; domain rules live in the component skills (`sc-dataset-search`,
 The external profile skill `geo-dataset-production-pipeline` must mirror
 this file, never contradict it.
 
-## Required order (13 steps, never reorder)
+## Required order (13 steps, never reorder — search to seal)
 
 1. **init run** — `python .agents/tools/sc_dataset/geo_envelope.py init-run <dir>/envelope.json --run-id <id> --query <q> [--query <q> ...]`.
 2. **search** — `python .agents/tools/sc_dataset/geo_search.py --query <q> --output-envelope <dir>/envelope.json --run-id <id>` (exit 0; per-query statuses recorded in the envelope).
@@ -59,8 +59,51 @@ this file, never contradict it.
     never declared).
 13. **seal** — `python .agents/tools/sc_dataset/geo_envelope.py seal <dir>/envelope.json` (exit 0 = immutable envelope + derived outcome; any validation issue exits 1 and the file bytes stay unchanged). A run whose admission was BLOCKED never reaches seal: record `python .agents/tools/sc_dataset/geo_envelope.py refuse <dir>/envelope.json --stage qualification --status BLOCKED_UPSTREAM --reason <r>`, outcome FAILURE stays derived from the file, the envelope remains unsealed (seal fail-closes with E_HANDOFF_MISSING).
 
+## Post-seal AnnData ingestion loop (steps 14-19, never reorder)
+
+Steps 1-13 close with the sealed registration envelope. From there the
+catalog feeds the AnnData ingestion loop; the loop is a standard stage of
+this pipeline, never a manually invoked add-on. Domain rules live in
+`sc-dataset-anndata-ingestion` (execution) and `sc-dataset-anndata-ingestion-review`
+(unresolved adjudication); order and gates are here.
+
+14. **ingestion** — per `sc-dataset-anndata-ingestion`: fixed internal order
+    download -> `geo_format_inspect.py` -> `geo_anndata_prepare.py` ->
+    `geo_anndata_load.py` (per recorded run `--max-iterations 10`), for every
+    include-decided registered dataset (or the declared subset — state it).
+15. **audit** — `uv run python .agents/tools/sc_dataset/geo_anndata_audit.py
+    --gse <GSE> --output <run-dir>/audit_pass<N>.json` (or `--all`;
+    `--pretty` for chat). Exit 0 with the partition complete (every required
+    GSM `verified_loaded` or `unresolved_recorded`) closes the loop early;
+    any `issues` (including `output_invalid`, `mapping_unproven`,
+    `never_attempted`, `claimed_success_missing_on_disk`) or an incomplete
+    partition -> step 16. File presence and loader self-status NEVER prove
+    completion — only the audit's h5py-verified categories do.
+16. **ingestion review** — per `sc-dataset-anndata-ingestion-review`: classify
+    every unresolved/issue item by the root-cause taxonomy with an evidence
+    chain and verdict; append-only artifacts under
+    `<run-dir>/ingestion_review/`.
+17. **controlled fix** — only for fixes the review justifies: adapter
+    generalization/new family, loader/prepare/tool repair, or an ingestion-
+    skill revision proposal (criteria/contract changes need user approval).
+    Code fixes follow the adapter generality policy + TDD and must pass the
+    full suite; then re-run step 14 for affected cases and step 15 again.
+18. **loop** — steps 14-17 form one cycle; at most 3 cycles per stage run,
+    and each cycle must change inputs (new evidence, new adapter capability,
+    fixed code). A cycle with unchanged inputs is a violation: stop and
+    close PARTIAL. The per-run loader iteration budget is separate and does
+    not multiply with this cap.
+19. **stage end record** — per GSE: the audit JSON (exit 0) or, on cap
+    exhaustion, the reviewer end record naming for every remaining GSM the
+    concrete missing information and the exhausted procedure. Report: cycle
+    count, audit exit codes before/after each cycle, per-category totals,
+    unresolved list, and proof the production DB stayed read-only (md5
+    before/after). A stage never ends on "the loader said success".
+
 ## Hard prohibitions
 - Never rewrite first-pass qualification rows from the review stage; review is append-only (`geo_review_decisions`).
+- Never hand-edit `geo_anndata_import_*` rows or fabricate GSM<->file mappings to close the ingestion loop; status changes happen only through a loader run.
+- Never skip step 15 because the loader validated at write time; the audit is the independent gate.
 - Never write `/workspace/data/geo.duckdb` outside an explicitly approved
   production run; tests use temp DBs only.
 - Never reorder steps 7–9; the grant (not the preflight invocation) is the

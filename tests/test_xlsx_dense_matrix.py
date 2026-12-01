@@ -130,3 +130,103 @@ def test_xlsx_formulas_and_garbage_refused(tmp_path: Path) -> None:
     assert ADAPTER.discover(_context(tmp_path)) == []
     (tmp_path / "impostor.xlsx").write_bytes(b"this is not a zip container at all")
     assert ADAPTER.discover(_context(tmp_path)) == []
+
+
+def test_token_label_tieback_maps_full_disjoint_partition(tmp_path: Path) -> None:
+    labels = [
+        "P1_Z_LPMC_S1", "P1_X_LPMC_S2", "P1_y-LPMC-S3",
+        "P1.z.LPMC.S4", "P1_X_LPMC_S5", "P1_Y_LPMC_S6",
+    ]
+    _write_xlsx(tmp_path / "partition.xlsx", ["Gene", *labels], [["ENSG1", *range(len(labels))]])
+    metadata = {
+        "GSM100": {"title": "x"}, "GSM200": {"title": "Y"}, "GSM300": {"title": "z"},
+    }
+    context = _context(tmp_path, gsms=tuple(metadata), metadata=metadata)
+
+    candidates = ADAPTER.discover(context)
+
+    assert len(candidates) == 3
+    assert {candidate.gsm_id for candidate in candidates} == set(metadata)
+    assert {candidate.gsm_id: candidate.components["gsm_n_columns"] for candidate in candidates} == {
+        "GSM100": 2, "GSM200": 2, "GSM300": 2,
+    }
+    x_candidate = next(candidate for candidate in candidates if candidate.gsm_id == "GSM100")
+    loaded = ADAPTER.load(context, x_candidate)
+    assert loaded.X.shape == (2, 1)
+    assert loaded.obs.index.tolist() == ["GSM100:P1_X_LPMC_S2", "GSM100:P1_X_LPMC_S5"]
+
+
+def test_real_dir_gse140123_discovery_proof() -> None:
+    """The linked paper (PMID 30670762, from !Series_pubmed_id) states
+    “56 cells from patient x, 128 cells from patient y, and 230 cells from
+    patient z”; discovered partitions independently match those counts.
+    """
+    import pytest
+
+    supplementary = Path(__file__).resolve().parents[1] / "data/downloads/GSE140123/supplementary"
+    if not supplementary.is_dir():
+        pytest.skip("real GSE140123 supplementary data are absent")
+    gsms = ("GSM4154642", "GSM4154643", "GSM4154644")
+    metadata = dict(zip(gsms, ({"title": "X"}, {"title": "Y"}, {"title": "Z"})))
+    context = _context(supplementary, gsms=gsms, metadata=metadata)
+    context.gse_id = "GSE140123"
+
+    candidates = ADAPTER.discover(context)
+
+    assert len(candidates) == 3
+    assert {candidate.gsm_id: candidate.components["gsm_n_columns"] for candidate in candidates} == {
+        "GSM4154642": 56, "GSM4154643": 128, "GSM4154644": 230,
+    }
+    assert {candidate.source_path.name for candidate in candidates} == {"GSE140123_counts_matrix.xlsx"}
+    assert all("GSE140123_tpm_matrix.xlsx" in candidate.components["alternatives"] for candidate in candidates)
+
+
+def test_token_label_tieback_refuses_range_titles(tmp_path: Path) -> None:
+    gsms = tuple(f"GSM{index}" for index in range(5))
+    metadata = {gsm: {"title": "Line A01 to A05"} for gsm in gsms}
+    labels = [f"Line_A{index:02d}" for index in range(1, 6)]
+    _write_xlsx(tmp_path / "range.xlsx", ["Gene", *labels], [["ENSG1", 1, 2, 3, 4, 5]])
+
+    assert ADAPTER.discover(_context(tmp_path, gsms=gsms, metadata=metadata)) == []
+
+
+def test_token_label_tieback_refuses_partial_coverage(tmp_path: Path) -> None:
+    metadata = {"GSM100": {"title": "x"}, "GSM200": {"title": "y"}}
+    _write_xlsx(tmp_path / "partial.xlsx", ["Gene", "P1_X_LPMC_S1", "P1_OTHER_LPMC_S2"],
+                [["ENSG1", 1, 2]])
+
+    assert ADAPTER.discover(_context(tmp_path, metadata=metadata)) == []
+
+
+def test_token_label_tieback_refuses_multi_letter_label(tmp_path: Path) -> None:
+    metadata = {"GSM100": {"title": "x"}, "GSM200": {"title": "y"}}
+    _write_xlsx(tmp_path / "ambiguous.xlsx", ["Gene", "P1_X_Y_LPMC_S1", "P1_X_LPMC_S2"],
+                [["ENSG1", 1, 2]])
+
+    assert ADAPTER.discover(_context(tmp_path, metadata=metadata)) == []
+
+
+def test_token_label_prefers_counts_over_tpm(tmp_path: Path) -> None:
+    labels = ["P1_X_LPMC_S1", "P1_Y_LPMC_S2"]
+    _write_xlsx(tmp_path / "GSE_counts_matrix.xlsx", ["Gene", *labels], [["ENSG1", 1.5, 2.5]])
+    _write_xlsx(tmp_path / "GSE_tpm_matrix.xlsx", ["Gene", *labels], [["ENSG1", 0.1, 0.2]])
+    metadata = {"GSM100": {"title": "x"}, "GSM200": {"title": "y"}}
+    candidates = ADAPTER.discover(_context(tmp_path, metadata=metadata))
+
+    assert len(candidates) == 2
+    assert {candidate.source_path.name for candidate in candidates} == {"GSE_counts_matrix.xlsx"}
+    assert all(any("raw-counts filename evidence" in warning for warning in candidate.warnings)
+               for candidate in candidates)
+    loaded = ADAPTER.load(_context(tmp_path, metadata=metadata), candidates[0])
+    assert loaded.uns["matrix_semantics"] == "unknown"
+
+
+def test_exact_label_tieback_unchanged(tmp_path: Path) -> None:
+    _write_xlsx(tmp_path / "exact.xlsx", ["Gene", "Sample Alpha", "Sample Beta"],
+                [["ENSG1", 1, 2]])
+
+    candidates = ADAPTER.discover(_context(tmp_path))
+
+    assert {candidate.gsm_id: candidate.components["column_label"] for candidate in candidates} == {
+        "GSM100": "Sample Alpha", "GSM200": "Sample Beta",
+    }
