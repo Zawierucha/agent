@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import sys
+import tarfile
 from collections import Counter
 from pathlib import Path
 
@@ -200,6 +202,83 @@ def test_typed_partition_does_not_disturb_gsm_token_path(tmp_path: Path) -> None
     assert ADAPTER.load(context, candidate).shape == (2, 2)
 
 
+def _write_bare_archive(root: Path, archive_name: str) -> Path:
+    archive_path = root / archive_name
+    payloads = {
+        "matrix.mtx.gz": gzip.compress(
+            b"%%MatrixMarket matrix coordinate integer general\n% fixture\n2 2 2\n1 1 3\n2 2 7\n"
+        ),
+        "barcodes.tsv.gz": gzip.compress(b"AA-1\nBB-1\n"),
+        "features.tsv.gz": gzip.compress(
+            b"GENE1\tGene one\tGene Expression\nADT1\tProtein one\tAntibody Capture\n"
+        ),
+    }
+    with tarfile.open(archive_path, "w:gz") as archive:
+        for name, payload in payloads.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return archive_path
+
+
+def _bare_report(archive: Path) -> dict:
+    return {"10x_candidate_groups": [{
+        "directory_or_archive_prefix": str(archive),
+        "sample_or_bundle_prefix": archive.stem,
+        "complete_standard_10x_triplet": True,
+        "bare_member_names": True,
+    }]}
+
+
+def test_bare_archive_triplet_discovered_by_gsm_token_name(tmp_path: Path) -> None:
+    archive = _write_bare_archive(tmp_path, "GSE_901_GSM901_bundle.tar.gz")
+    context = _context(tmp_path, titles={"GSM901": "unrelated title"},
+                       format_report=_bare_report(archive))
+
+    candidates = ADAPTER.discover(context)
+
+    assert len(candidates) == 1
+    assert candidates[0].gsm_id == "GSM901"
+    assert candidates[0].format_guess == "matrix_market_expression_matrix"
+    assert candidates[0].archive_member_map is True
+    assert set(candidates[0].components) == {"matrix", "barcodes", "features"}
+
+
+def test_bare_archive_triplet_discovered_by_typed_title_stem(tmp_path: Path) -> None:
+    archive = _write_bare_archive(tmp_path, "FibA_A01.tar.gz")
+    context = _context(tmp_path, titles={
+        "GSM911": "Fibroblast FibA A01, GEX",
+        "GSM912": "Fibroblast FibA A01, HTO",
+    }, format_report=_bare_report(archive))
+
+    candidates = _typed(ADAPTER.discover(context))
+
+    assert {(candidate.gsm_id, candidate.components["partition"]) for candidate in candidates} == {
+        ("GSM911", "Gene Expression"), ("GSM912", "Antibody Capture")
+    }
+    assert all(candidate.source_path == archive and candidate.archive_member_map for candidate in candidates)
+
+
+def test_bare_archive_without_gsm_evidence_refused(tmp_path: Path) -> None:
+    archive = _write_bare_archive(tmp_path, "FibA_A01.tar.gz")
+    titles = {f"GSM{920 + index}": "FibA, Line A01 to A05, GEX" for index in range(5)}
+    context = _context(tmp_path, titles=titles, format_report=_bare_report(archive))
+
+    assert ADAPTER.discover(context) == []
+
+
+def test_prefixed_group_behavior_unchanged(tmp_path: Path) -> None:
+    components = _write_triplet(tmp_path, "GSM930_library")
+    context = _context(tmp_path, titles={"GSM930": "Library, GEX"}, gsms={"GSM930"})
+
+    candidates = ADAPTER.discover(context)
+
+    assert len(candidates) == 1
+    assert candidates[0].gsm_id == "GSM930"
+    assert candidates[0].format_guess == "matrix_market_expression_matrix"
+    assert candidates[0].components["matrix"] == str(components["matrix"])
+
+
 _SOFT_DIR = ROOT / "data" / "reports" / "anndata_trial_20261127" / "gsm_soft"
 
 
@@ -226,6 +305,32 @@ def _real_context(gse_id: str, gsms: set[str]) -> AdapterContext:
         canonical_schema=schema,
         schema_sha256="read-only-proof",
     )
+
+
+def test_gse237034_bare_groups_are_visible_but_mapping_still_refused() -> None:
+    from tools.sc_dataset import geo_format_inspect as inspector
+
+    data_dir = ROOT / "data" / "downloads" / "GSE237034" / "supplementary"
+    if not data_dir.is_dir() or not _SOFT_DIR.is_dir():
+        pytest.skip("GSE237034 real download or metadata is unavailable")
+    archives = sorted(path for path in data_dir.rglob("*") if path.is_file() and
+                      path.name.lower().endswith((".tar", ".tar.gz", ".tgz")))
+    if not archives:
+        pytest.skip("GSE237034 archive files are unavailable")
+    inventory = []
+    for archive_path in archives:
+        inspected = inspector.inspect_file(archive_path, data_dir, True)
+        inventory.extend({
+            "name": f"{inspected['relative_path']}::{member['name']}",
+            "relative_path": f"{inspected['relative_path']}::{member['name']}",
+            "format_guess": member["format_guess"],
+        } for member in inspected.get("archive_inspection", {}).get("members", []))
+    groups = inspector.group_10x_candidates(inventory)
+    assert sum(group["complete_standard_10x_triplet"] for group in groups) > 0
+
+    context = _real_context("GSE237034", {f"GSM{number}" for number in range(7593306, 7593322)})
+    context.format_report = {"10x_candidate_groups": groups}
+    assert ADAPTER.discover(context) == []
 
 
 def test_typed_partition_real_family_discovery_proof() -> None:

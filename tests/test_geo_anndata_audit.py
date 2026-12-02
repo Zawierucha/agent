@@ -166,6 +166,76 @@ def test_audit_flags_manifest_size_mismatch(tmp_path: Path) -> None:
     assert result["exit_code"] == 1
 
 
+def test_audit_adapter_gap_without_procedure_proof_fails_closed(tmp_path: Path) -> None:
+    db = tmp_path / "geo.duckdb"
+    make_db(db)
+    add_records(db, [("GSM100001", "needs_adapter", None, None, None, "no_matching_adapter")])
+
+    result = run_audit(db, tmp_path)
+
+    dataset = result["datasets"][0]
+    assert dataset["gsms"][0]["category"] == "procedure_not_recorded"
+    assert dataset["category_counts"]["procedure_not_recorded"] == 1
+    assert dataset["issues"][0]["code"] == "procedure_not_recorded"
+    assert "discovery_contracts_reviewed" in dataset["issues"][0]["detail"]
+    assert result["exit_code"] == 1
+    assert result["schema_version"] == "1.1"
+
+
+def test_audit_adapter_gap_with_valid_existing_output_still_requires_procedure(tmp_path: Path) -> None:
+    db = tmp_path / "geo.duckdb"
+    make_db(db)
+    output = tmp_path / "anndata" / "GSE100001" / "GSM100001.h5ad"
+    make_h5ad(output)
+    add_records(db, [("GSM100001", "needs_adapter", output, 2, 3, "no_matching_adapter")])
+
+    result = run_audit(db, tmp_path)
+
+    assert result["datasets"][0]["gsms"][0]["category"] == "procedure_not_recorded"
+    assert result["exit_code"] == 1
+
+
+def test_audit_review_root_defaults_to_report_root(tmp_path: Path) -> None:
+    db = tmp_path / "geo.duckdb"
+    make_db(db)
+    add_records(db, [("GSM100001", "needs_adapter", None, None, None, "no_matching_adapter")])
+    artifact = tmp_path / "reports" / "nested" / "review_results_fixture.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(json.dumps({"cases": [{"gse_id": "GSE100001", "gsm_id": "GSM100001",
+        "verdict": "external_workflow_required"}]}))
+
+    result = run_audit(db, tmp_path)
+
+    assert result["datasets"][0]["gsms"][0]["category"] == "unresolved_recorded"
+    assert result["review_artifacts"] == [str(artifact)]
+
+
+def test_audit_adapter_gap_accepts_specific_and_gse_wide_review_proof(tmp_path: Path) -> None:
+    db = tmp_path / "geo.duckdb"
+    make_db(db, gsms=("GSM100001", "GSM100002"))
+    add_records(db, [
+        ("GSM100001", "needs_adapter", None, None, None, "no_matching_adapter"),
+        ("GSM100002", "needs_adapter", None, None, None, "no_matching_adapter"),
+    ])
+    artifact = tmp_path / "reviews" / "nested" / "review_results_fixture.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(json.dumps({"cases": [
+        {"gsm_id": "GSM100001", "gse_id": "GSE100001", "procedure": {"missing_adapter": {
+            "discovery_contracts_reviewed": ["tenx_mtx"],
+            "generalization_assessment": "Existing behavior is generic but lacks archive-member bare-name support.",
+            "outcome": "Adapter candidate exists but GSM identity evidence is insufficient."}}},
+        {"gsm_id": None, "gse_id": "GSE100001", "verdict": "external_workflow_required"},
+    ]}))
+
+    result = run_audit(db, tmp_path, review_root=tmp_path / "reviews")
+
+    dataset = result["datasets"][0]
+    assert [item["category"] for item in dataset["gsms"]] == ["unresolved_recorded", "unresolved_recorded"]
+    assert dataset["category_counts"]["procedure_not_recorded"] == 0
+    assert result["exit_code"] == 0
+    assert result["review_artifacts"] == [str(artifact)]
+
+
 def test_audit_partitions_all_required_gsms(tmp_path: Path) -> None:
     db = tmp_path / "geo.duckdb"
     gsms = ("GSM100001", "GSM100002", "GSM100003", "GSM100004")
@@ -180,6 +250,10 @@ def test_audit_partitions_all_required_gsms(tmp_path: Path) -> None:
     add_records(db, [("GSM100001", "success", valid, 2, 3, None),
         ("GSM100002", "success", invalid, 2, 3, None),
         ("GSM100003", "needs_adapter", None, None, None, "no file-to-GSM mapping")])
+    proof = tmp_path / "reports" / "review_results_fixture.json"
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    proof.write_text(json.dumps({"cases": [{"gse_id": "GSE100001", "gsm_id": "GSM100003",
+        "verdict": "external_workflow_required"}]}))
 
     result = run_audit(db, tmp_path)
 
@@ -198,6 +272,10 @@ def test_audit_unresolved_recorded_vs_unrecorded(tmp_path: Path) -> None:
     add_records(db, [("GSM100001", "needs_manual_review", None, None, None, "AIRR-only source"),
         ("GSM100002", "failed", None, None, None, None)])
 
+    proof = tmp_path / "reports" / "review_results_fixture.json"
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    proof.write_text(json.dumps({"cases": [{"gse_id": "GSE100001", "gsm_id": "GSM100001",
+        "verdict": "external_workflow_required"}]}))
     result = run_audit(db, tmp_path)
 
     dataset = result["datasets"][0]

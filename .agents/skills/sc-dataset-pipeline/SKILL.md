@@ -1,7 +1,7 @@
 ---
 name: sc-dataset-pipeline
 description: Run the gated GEO pipeline - search to sealed registration.
-version: 0.2.0
+version: 0.2.1
 author: Piotr Zawierucha, Hermes Agent
 license: MIT
 platforms: [linux]
@@ -76,8 +76,13 @@ this pipeline, never a manually invoked add-on. Domain rules live in
     `--pretty` for chat). Exit 0 with the partition complete (every required
     GSM `verified_loaded` or `unresolved_recorded`) closes the loop early;
     any `issues` (including `output_invalid`, `mapping_unproven`,
-    `never_attempted`, `claimed_success_missing_on_disk`) or an incomplete
-    partition -> step 16. File presence and loader self-status NEVER prove
+    `never_attempted`, `claimed_success_missing_on_disk`,
+    `procedure_not_recorded`) or an incomplete partition -> step 16.
+    Adapter-family unresolved cases require procedure proof: the audit
+    validates the review artifact's `procedure.missing_adapter` block (or an
+    `external_workflow_required` verdict) per
+    `sc-dataset-anndata-ingestion-review`; a loader `needs_adapter` row alone
+    is never closure evidence and `procedure_not_recorded` keeps exit != 0. File presence and loader self-status NEVER prove
     completion — only the audit's h5py-verified categories do.
 16. **ingestion review** — per `sc-dataset-anndata-ingestion-review`: classify
     every unresolved/issue item by the root-cause taxonomy with an evidence
@@ -104,6 +109,7 @@ this pipeline, never a manually invoked add-on. Domain rules live in
 - Never rewrite first-pass qualification rows from the review stage; review is append-only (`geo_review_decisions`).
 - Never hand-edit `geo_anndata_import_*` rows or fabricate GSM<->file mappings to close the ingestion loop; status changes happen only through a loader run.
 - Never skip step 15 because the loader validated at write time; the audit is the independent gate.
+- Never close an ingestion stage on a `needs_adapter`/`no_matching_adapter` row alone: without a review artifact recording the executed missing-adapter procedure (or an external-workflow verdict), the stage stays open.
 - Never write `/workspace/data/geo.duckdb` outside an explicitly approved
   production run; tests use temp DBs only.
 - Never reorder steps 7–9; the grant (not the preflight invocation) is the

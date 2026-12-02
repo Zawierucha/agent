@@ -19,14 +19,14 @@ _TOOL_IMPORT_ROOT = Path(__file__).resolve().parents[2]
 if not any((_candidate / "tools").is_dir() for _candidate in map(Path, sys.path)):
     sys.path.insert(0, str(_TOOL_IMPORT_ROOT))
 
-VERSION = "1.0"
+VERSION = "1.1"
 DEFAULT_DB = Path("data/geo.duckdb")
 DEFAULT_DOWNLOAD_ROOT = Path("data/downloads")
 DEFAULT_ANN_DATA_ROOT = Path("data/anndata")
 DEFAULT_SCHEMA = Path("data/anndata_schema.json")
 DEFAULT_REPORT_ROOT = Path("data/reports")
 CATEGORIES = ("verified_loaded", "claimed_success_missing_on_disk", "output_invalid",
-              "mapping_unproven", "unresolved_recorded", "never_attempted")
+              "mapping_unproven", "unresolved_recorded", "procedure_not_recorded", "never_attempted")
 UNRESOLVED_STATUSES = {"needs_adapter", "needs_manual_review", "partial", "failed"}
 
 
@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--anndata-root", type=Path, default=DEFAULT_ANN_DATA_ROOT)
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
     parser.add_argument("--report-root", type=Path, default=DEFAULT_REPORT_ROOT)
+    parser.add_argument("--review-root", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--pretty", action="store_true")
     parser.add_argument("--verify-sha256", action="store_true")
@@ -204,6 +205,58 @@ def _evidence_for(gse: str, root: Path, anndata_root: Path, required: list[str])
     return records
 
 
+def _review_artifacts(root: Path) -> list[Path]:
+    """List review artifacts deterministically without modifying them."""
+    return sorted(root.rglob("review_results*.json"), key=lambda path: str(path)) if root.is_dir() else []
+
+
+def _review_proof_by_gse(paths: list[Path]) -> dict[str, set[str]]:
+    """Collect GSM-specific and GSE-wide valid missing-adapter procedure proofs."""
+    proof: dict[str, set[str]] = {}
+    for path in paths:
+        data = _load_json(path)
+        cases = data.get("cases", []) if data else []
+        if not isinstance(cases, list):
+            cases = []
+        # Preserve the existing closure artifact's explicit external-workflow
+        # verdict as GSE-wide proof while new artifacts use the cases contract.
+        final_per_case = data.get("final_per_case", {}) if data else {}
+        if isinstance(final_per_case, dict):
+            cases.extend(
+                {"gse_id": gse, "gsm_id": None, "verdict": detail.get("verdict")}
+                for gse, detail in final_per_case.items()
+                if isinstance(gse, str) and isinstance(detail, dict)
+            )
+        for entry in cases:
+            if not isinstance(entry, dict):
+                continue
+            gse = entry.get("gse_id")
+            gsm = entry.get("gsm_id")
+            if not isinstance(gse, str) or not gse:
+                continue
+            procedure = entry.get("procedure")
+            missing_adapter = procedure.get("missing_adapter") if isinstance(procedure, dict) else None
+            contracts = missing_adapter.get("discovery_contracts_reviewed") if isinstance(missing_adapter, dict) else None
+            valid_procedure = (
+                isinstance(contracts, list) and len(contracts) >= 1
+                and isinstance(missing_adapter.get("generalization_assessment"), str)
+                and bool(missing_adapter["generalization_assessment"].strip())
+                and isinstance(missing_adapter.get("outcome"), str)
+                and bool(missing_adapter["outcome"].strip())
+            )
+            if entry.get("verdict") != "external_workflow_required" and not valid_procedure:
+                continue
+            if gsm is None:
+                proof.setdefault(gse, set()).add("*")
+            elif isinstance(gsm, str) and gsm:
+                proof.setdefault(gse, set()).add(gsm)
+    return proof
+
+
+def _has_review_proof(proof: dict[str, set[str]], gse: str, gsm: str) -> bool:
+    return "*" in proof.get(gse, set()) or gsm in proof.get(gse, set())
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -271,7 +324,8 @@ def _attempt_evidence(con: duckdb.DuckDBPyConnection, gse: str) -> dict[str, lis
     return result
 
 def _audit_dataset(con: duckdb.DuckDBPyConnection, gse: str, args: argparse.Namespace,
-                   schema: dict[str, Any], schema_hash: str) -> dict[str, Any]:
+                   schema: dict[str, Any], schema_hash: str,
+                   review_proof: dict[str, set[str]]) -> dict[str, Any]:
     decision_row = con.execute("SELECT qualification FROM geo_qualification WHERE gse_id=?", [gse]).fetchone()
     decision = str(decision_row[0]).lower() if decision_row and decision_row[0] else None
     issues: list[dict[str, Any]] = []
@@ -318,16 +372,25 @@ def _audit_dataset(con: duckdb.DuckDBPyConnection, gse: str, args: argparse.Name
         if present and row and status == "success" and n_obs is not None and row[4] is None and row[5] is None:
             _check(h5_checks, "report_or_db_dimensions", True, "dimensions read from H5AD")
         valid = present and bool(h5_checks) and all(item["ok"] for item in h5_checks)
+        adapter_reasons = {"no_matching_adapter", "needs_adapter"}
+        adapter_signals = {
+            status, str(row[7] or "").lower() if row else "",
+            str(row[8] or "").lower() if row else "",
+            str(report_record.get("error_category", "")).lower(),
+            str(report_record.get("detail", "")).lower(),
+        }
+        adapter_signals.update(str(item.get("error_category") or "").lower() for item in gsm_attempts)
+        adapter_family = not claims_success and bool(adapter_signals & adapter_reasons)
+        procedure_proven = _has_review_proof(review_proof, gse, gsm)
         if claims_success and not present:
             category = "claimed_success_missing_on_disk"
             issues.append({"code": category, "gsm_id": gsm, "detail": f"success claimed but file missing: {path}"})
-        elif (present and not row and report_status == "unresolved") or (
-            not present and not row and report_status == "unresolved"
-        ):
+        elif (((present and not row) or (not present and not row))
+              and report_status == "unresolved"):
             category = "unresolved_recorded"
             reason = str(report_record.get("detail", "unresolved evidence"))
             unresolved.append({"gsm_id": gsm, "reason": reason, "detail": reason})
-        elif valid and status in UNRESOLVED_STATUSES and row and (row[7] or row[8]):
+        elif valid and status in UNRESOLVED_STATUSES and row and (row[7] or row[8]) and not adapter_family:
             category = "unresolved_recorded"
             reason = str(row[7] or row[8])
             unresolved.append({"gsm_id": gsm, "reason": reason, "detail": str(row[8] or row[7])})
@@ -335,6 +398,15 @@ def _audit_dataset(con: duckdb.DuckDBPyConnection, gse: str, args: argparse.Name
             category = "output_invalid"
             failed = [item for item in h5_checks if not item["ok"]]
             issues.append({"code": category, "gsm_id": gsm, "detail": "; ".join(f"{c['check']}: {c['detail']}" for c in failed)})
+        elif adapter_family:
+            category = "unresolved_recorded" if procedure_proven else "procedure_not_recorded"
+            reason = str((row[7] or row[8]) if row else report_record.get("detail", report_status))
+            detail = str((row[8] or row[7]) if row else report_record.get("detail", report_status))
+            if procedure_proven:
+                unresolved.append({"gsm_id": gsm, "reason": reason, "detail": detail})
+            else:
+                issues.append({"code": category, "gsm_id": gsm,
+                               "detail": "Adapter-family unresolved evidence requires a review_results*.json case with verdict external_workflow_required or procedure.missing_adapter.discovery_contracts_reviewed, generalization_assessment, and outcome."})
         elif present and not row and not report_status:
             category = "mapping_unproven"
             issues.append({"code": category, "gsm_id": gsm, "detail": "H5AD exists without import sample row or report provenance"})
@@ -395,6 +467,9 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
     if schema.get("status") != "canonical" or "anndata_contract" not in schema:
         raise ValueError("schema is not a canonical AnnData contract")
     schema_hash = hashlib.sha256(schema_bytes).hexdigest()
+    review_root = args.review_root if args.review_root is not None else args.report_root
+    review_artifacts = _review_artifacts(review_root)
+    review_proof = _review_proof_by_gse(review_artifacts)
     with args.db.open("rb") as db_stream:
         db_md5 = hashlib.file_digest(db_stream, "md5").hexdigest()
     con = duckdb.connect(str(args.db), read_only=True)
@@ -410,7 +485,7 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
             gses = sorted(db_gses)
         else:
             gses = sorted({str(gse).upper() for gse in args.gse})
-        datasets = [_audit_dataset(con, gse, args, schema, schema_hash) for gse in gses]
+        datasets = [_audit_dataset(con, gse, args, schema, schema_hash, review_proof) for gse in gses]
     finally:
         con.close()
     issues = [item for dataset in datasets for item in dataset["issues"]]
@@ -423,7 +498,8 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
     return {"tool":"geo_anndata_audit","schema_version":VERSION,
         "generated_at_utc":datetime.now(UTC).isoformat(),"read_only":True,"db_path":str(args.db),
         "db_md5":db_md5,"anndata_root":str(args.anndata_root),
-        "downloads_root":str(args.download_root),"schema_sha256":schema_hash,"datasets":datasets,
+        "downloads_root":str(args.download_root),"schema_sha256":schema_hash,
+        "review_artifacts":[str(path) for path in review_artifacts],"datasets":datasets,
         "totals":totals,"issues":issues,"exit_code":1 if issues else 0}
 
 

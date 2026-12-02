@@ -25,7 +25,7 @@ TAXONOMY = (
 )
 AUDIT_CATEGORIES = (
     "verified_loaded", "claimed_success_missing_on_disk", "output_invalid",
-    "mapping_unproven", "unresolved_recorded", "never_attempted",
+    "mapping_unproven", "unresolved_recorded", "procedure_not_recorded", "never_attempted",
 )
 
 
@@ -124,3 +124,19 @@ def test_source_content_invalid_rule_present() -> None:
     ingestion = INGESTION_SKILL.read_text().lower()
     assert "never zero-fill" in ingestion, "ingestion skill must forbid value imputation"
     assert "content-violation counts" in ingestion
+
+
+def test_procedure_proof_machine_contract_in_docs() -> None:
+    """The audit-enforced procedure proof must be documented verbatim in the
+    review skill and mirrored in pipeline + ingestion closure rules."""
+    review = REVIEW_SKILL.read_text()
+    for token in ("discovery_contracts_reviewed", "generalization_assessment",
+                  "format_supported_mapping_missing", "external_workflow_required",
+                  "procedure_not_recorded", "NEVER proof"):
+        assert token in review, f"review skill missing machine-contract token: {token}"
+    pipeline = PIPELINE_SKILL.read_text()
+    assert "procedure_not_recorded" in pipeline
+    assert "never closure evidence" in pipeline
+    assert "needs_adapter" in pipeline and "stays open" in pipeline
+    ingestion = INGESTION_SKILL.read_text().lower()
+    assert "never closure evidence" in ingestion

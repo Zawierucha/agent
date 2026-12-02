@@ -1,6 +1,6 @@
 ---
 name: sc-dataset-anndata-ingestion
-version: 0.6.2
+version: 0.6.3
 description: Actively convert downloaded GEO supplementary files into validated AnnData .h5ad objects; build or extend generic adapters and resolve GSM mappings until every included GSM is loaded or exhausted with recorded evidence.
 author: Piotr Zawierucha, Hermes Agent
 license: MIT
@@ -216,7 +216,7 @@ it.
    ```
 
 4. If a registered adapter succeeds, review the validation summary and output files. The loader validates in memory, writes to a temporary H5AD, reopens it, validates it again, and atomically renames it only after both validations pass.
-5. If the report returns `needs_adapter`, `partial`, or a recoverable adapter error, that is a work item, not a conclusion: run the missing-adapter procedure, then retry the unresolved input with the returned `run_id` and the new or extended adapter name:
+5. If the report returns `needs_adapter`, `partial`, or a recoverable adapter error, that is a work item, not a conclusion: run the missing-adapter procedure, then retry the unresolved input with the returned `run_id` and the new or extended adapter name. The stored `needs_adapter` row is the loader's own claim, never closure evidence: only `geo_anndata_audit.py` accepting a review artifact with the executed procedure (schema in `sc-dataset-anndata-ingestion-review`) may close such a case:
 
    ```bash
    uv run python .agents/tools/sc_dataset/geo_anndata_load.py \

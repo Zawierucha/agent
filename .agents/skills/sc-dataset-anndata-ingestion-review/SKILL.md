@@ -1,7 +1,7 @@
 ---
 name: sc-dataset-anndata-ingestion-review
 description: Use when auditing/reviewing AnnData ingestion results.
-version: 0.2.0
+version: 0.3.0
 author: Piotr Zawierucha, Hermes Agent
 license: MIT
 platforms: [linux]
@@ -74,6 +74,34 @@ that proves it and the owning component for the fix:
   wrapped row labels into value cells, non-integer values in a file named
   counts); owner: end record quantifying the violations; imputing, truncating,
   or retyping values to force the file through is never allowed.
+
+## Two independent verdicts per unresolved GSM (mandatory split)
+
+Every unresolved GSM receives BOTH verdicts, recorded separately:
+`format_verdict` (can the source structure be read by any adapter, after the
+missing-adapter procedure) and `mapping_verdict` (is there explicit GSM<->file
+evidence). A missing mapping NEVER excuses skipping the missing-adapter
+procedure, and a working format NEVER proves the mapping. The only case where
+the missing-adapter procedure is not run is a file explicitly identified as
+non-expression (`external_workflow_required`).
+
+## Procedure proof — machine contract (audit-enforced)
+
+`geo_anndata_audit.py` refuses to close adapter-family unresolved cases
+(`no_matching_adapter`/`needs_adapter` reasons) without recorded proof. Each
+such case in `review_results*.json` must carry:
+
+```json
+"procedure": {"missing_adapter": {
+  "discovery_contracts_reviewed": ["<adapter name>", "..."],
+  "generalization_assessment": "<which adapter was examined for extension, what evidence supports or rejects a general change>",
+  "outcome": "attempted_conversion | refused_generalization | format_supported_mapping_missing | external_workflow_required"
+}}
+```
+
+A case with `verdict: "external_workflow_required"` is exempt without the
+block. A `needs_adapter` row in the database is NEVER proof — only this
+artifact is. The audit reports `procedure_not_recorded` issues and exits 1.
 
 ## Procedure per case (escalate only on need)
 

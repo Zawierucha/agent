@@ -127,6 +127,19 @@ class TenxMatrixMarketAdapter:
             found.add(kind)
         return bool(lines) and required_kinds.issubset(found)
 
+    @staticmethod
+    def _bare_kind(name: str) -> str | None:
+        return {
+            "matrix.mtx": "matrix", "matrix.mtx.gz": "matrix",
+            "barcodes.tsv": "barcodes", "barcodes.tsv.gz": "barcodes",
+            "features.tsv": "features", "features.tsv.gz": "features",
+        }.get(name.casefold())
+
+    @staticmethod
+    def _archive_stem(name: str) -> str:
+        stem = re.sub(r"(?i)\.(?:tar\.gz|tgz|tar|zip)$", "", name)
+        return re.sub(r"(?i)^GSE_\d+_", "", stem)
+
     def discover(self, context: AdapterContext) -> list[LoadCandidate]:
         if not any(group.get("complete_standard_10x_triplet")
                    for group in context.format_report.get("10x_candidate_groups", [])):
@@ -137,6 +150,11 @@ class TenxMatrixMarketAdapter:
             tuple[str, str, str], dict[str, list[tuple[str, Path, bool, str]]]
         ] = defaultdict(lambda: defaultdict(list))
         typed_stems: dict[tuple[str, str, str], str] = {}
+        bare_archive_keys: set[tuple[str, str, str]] = set()
+        bare_components: dict[tuple[str, str, str], dict[str, str]] = defaultdict(dict)
+        bare_origins: dict[tuple[str, str, str], tuple[Path, str]] = {}
+        bare_loose: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+        report_groups = context.format_report.get("10x_candidate_groups", [])
 
         for archive_path in sorted(context.supplementary_dir.rglob("*")):
             if not archive_path.is_file():
@@ -158,6 +176,13 @@ class TenxMatrixMarketAdapter:
                     parent, _, base = member_name.replace("\\", "/").rpartition("/")
                     match = PART_RE.match(base)
                     if not match:
+                        bare_kind = self._bare_kind(base)
+                        if bare_kind is None:
+                            continue
+                        group_key = (str(archive_path), parent, "bare")
+                        bare_archive_keys.add(group_key)
+                        bare_components[group_key][bare_kind] = member_name
+                        bare_origins[group_key] = (archive_path, parent)
                         continue
                     prefix = match.group("prefix")
                     gsm_match = GSM_RE.search(prefix)
@@ -176,11 +201,56 @@ class TenxMatrixMarketAdapter:
                 continue
 
         archive_suffixes = (".tar", ".tar.gz", ".tgz", ".zip")
+        for key in sorted(bare_archive_keys):
+            components = bare_components[key]
+            if set(components) != {"matrix", "barcodes", "features"}:
+                continue
+            archive_path, parent = bare_origins[key]
+            prefixed_complete = any(
+                candidate_key[0] == str(archive_path) and candidate_key[1] == parent
+                and set(candidate_components) == {"matrix", "barcodes", "features"}
+                for candidate_key, candidate_components in groups.items()
+            ) or any(
+                candidate_key[0] == str(archive_path) and candidate_key[1] == parent
+                and set(candidate_components) == {"matrix", "barcodes", "features"}
+                for candidate_key, candidate_components in typed_groups.items()
+            )
+            if prefixed_complete:
+                continue
+            report_bare = any(
+                group.get("complete_standard_10x_triplet")
+                and group.get("bare_member_names") is True
+                and str(group.get("directory_or_archive_prefix", "")).endswith(str(archive_path))
+                for group in report_groups
+            )
+            archive_bare = all(self._bare_kind(name.rsplit("/", 1)[-1]) is not None
+                               for name in components.values())
+            if not (report_bare or archive_bare):
+                continue
+            gsm_match = GSM_RE.search(archive_path.name)
+            relative = str(archive_path.relative_to(context.supplementary_dir))
+            if gsm_match:
+                gsm = gsm_match.group(0).upper()
+                if gsm in context.include_gsms:
+                    candidate_key = (str(archive_path), parent, gsm)
+                    groups[candidate_key].update(components)
+                    origins[candidate_key] = (archive_path, True, relative)
+                continue
+            stem = self._archive_stem(archive_path.name)
+            candidate_key = (str(archive_path), parent, stem.casefold())
+            for kind, member_name in components.items():
+                typed_groups[candidate_key][kind].append((member_name, archive_path, True, relative))
+            typed_stems[candidate_key] = stem
+
         for path in sorted(context.supplementary_dir.rglob("*")):
             if not path.is_file() or path.name.lower().endswith(archive_suffixes):
                 continue
             match = PART_RE.match(path.name)
             if not match:
+                bare_kind = self._bare_kind(path.name)
+                if bare_kind:
+                    loose_key = (str(path.parent), "bare")
+                    bare_loose[loose_key][bare_kind] = str(path)
                 continue
             prefix = match.group("prefix")
             gsm_match = GSM_RE.search(prefix)
@@ -196,6 +266,17 @@ class TenxMatrixMarketAdapter:
                 key = ("directory", relative_parent, stem.casefold())
                 typed_groups[key][self._kind(match)].append((str(path), path, False, str(path.relative_to(context.supplementary_dir))))
                 typed_stems[key] = stem
+
+        for key, components in sorted(bare_loose.items()):
+            if set(components) != {"matrix", "barcodes", "features"}:
+                continue
+            directory = Path(key[0])
+            stem = self._typed_stem(Path(components["matrix"]).name)
+            typed_key = ("directory", str(directory.relative_to(context.supplementary_dir)), stem.casefold())
+            for kind, member_name in components.items():
+                typed_groups[typed_key][kind].append((member_name, Path(member_name), False,
+                    str(Path(member_name).relative_to(context.supplementary_dir))))
+            typed_stems[typed_key] = stem
 
         candidates = []
         # Keep the original GSM-token mapping path and candidate shape unchanged.

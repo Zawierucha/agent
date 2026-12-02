@@ -7,7 +7,7 @@ import re
 import tarfile
 import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 VERSION = "0.2.0"
@@ -16,7 +16,7 @@ SAMPLE_BYTES = 65536
 ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".zip", ".7z", ".rar")
 
 def utc_now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 def sha256_file(path):
     digest = hashlib.sha256()
@@ -169,14 +169,26 @@ def inspect_archive(path):
     return result
 
 def group_10x_candidates(items):
+    """Group prefixed bundles and archive bare triplets by archive stem.
+
+    Bare archive stems strip a leading ``GSE_<digits>_`` and one of
+    ``.tar.gz``, ``.tgz``, or ``.tar``; a complete prefixed group takes priority.
+    """
     groups = defaultdict(dict)
+    bare_groups = defaultdict(lambda: defaultdict(list))
+    loose_bare_groups = defaultdict(lambda: defaultdict(list))
     suffix_patterns = (
         ("matrix", re.compile(r"^(?P<prefix>.+?)[._-]matrix\.mtx(?:\.gz)?$", re.IGNORECASE)),
         ("barcodes", re.compile(r"^(?P<prefix>.+?)[._-]barcodes\.tsv(?:\.gz)?$", re.IGNORECASE)),
         ("features", re.compile(r"^(?P<prefix>.+?)[._-](?:features|genes)\.tsv(?:\.gz)?$", re.IGNORECASE)),
     )
+    bare_names = {
+        "matrix.mtx.gz": "matrix", "matrix.mtx": "matrix",
+        "barcodes.tsv.gz": "barcodes", "barcodes.tsv": "barcodes",
+        "features.tsv.gz": "features", "features.tsv": "features",
+    }
     for item in items:
-        name = item.get("name", "")
+        name = item.get("relative_path", item.get("name", ""))
         normalized = name.replace("\\", "/")
         if "::" in normalized:
             archive_name, member_name = normalized.split("::", 1)
@@ -188,6 +200,7 @@ def group_10x_candidates(items):
         path_name = path_name.strip("/")
         parent = path_name.rsplit("/", 1)[0] if "/" in path_name else "."
         base = path_name.rsplit("/", 1)[-1]
+        matched = False
         for kind, pattern in suffix_patterns:
             match = pattern.match(base)
             if not match:
@@ -195,7 +208,13 @@ def group_10x_candidates(items):
             prefix = match.group("prefix")
             group_key = (origin, parent, prefix)
             groups[group_key][kind] = name
+            matched = True
             break
+        if not matched and base.casefold() in bare_names:
+            target = bare_groups if origin else loose_bare_groups
+            key = (origin, parent) if origin else ("", parent)
+            target[key][bare_names[base.casefold()]].append(name)
+
     result = []
     for (origin, parent, prefix), parts in sorted(groups.items()):
         missing = sorted({"matrix", "barcodes", "features"} - set(parts))
@@ -210,7 +229,39 @@ def group_10x_candidates(items):
             "interpretation": "candidate_standard_10x_matrix_market_bundle" if not missing else "partial_10x_like_bundle",
             "confidence": "high" if not missing else "moderate",
         })
-    return result
+    all_bare_groups = {**bare_groups, **loose_bare_groups}
+    for (origin, parent), grouped_parts in sorted(all_bare_groups.items()):
+        if set(grouped_parts) != {"matrix", "barcodes", "features"} or any(
+            len(values) != 1 for values in grouped_parts.values()
+        ):
+            continue
+        parts = {kind: values[0] for kind, values in grouped_parts.items()}
+        # A prefixed complete triplet within this archive directory is more
+        # specific evidence; do not emit a second group for co-located bare files.
+        if origin and any(group_origin == origin and group_parent == parent
+                          and set(group_parts) == {"matrix", "barcodes", "features"}
+                          for (group_origin, group_parent, _), group_parts in groups.items()):
+            continue
+        if origin:
+            archive_name = origin.rsplit("/", 1)[-1]
+            stem = re.sub(r"(?i)\.(?:tar\.gz|tgz|tar)$", "", archive_name)
+            stem = re.sub(r"(?i)^GSE_\d+_", "", stem)
+        else:
+            base_path = Path(parent) / Path(parts["matrix"]).name
+            stem = re.sub(r"(?i)\.mtx(?:\.gz)?$", "", base_path.name)
+        group_path = "/".join(part for part in (origin, parent if parent != "." else "", stem) if part)
+        result.append({
+            "directory_or_archive_prefix": group_path or stem,
+            "sample_or_bundle_prefix": stem,
+            "members": parts,
+            "detected_components": sorted(parts),
+            "missing_components": [],
+            "complete_standard_10x_triplet": True,
+            "bare_member_names": bool(origin),
+            "interpretation": "candidate_standard_10x_matrix_market_bundle",
+            "confidence": "high",
+        })
+    return sorted(result, key=lambda group: (group["directory_or_archive_prefix"], group["sample_or_bundle_prefix"]))
 
 def find_input_root(download_root, gse, explicit):
     if explicit:
@@ -239,7 +290,7 @@ def inspect_file(path, root, skip_hash):
         "name": path.name,
         "relative_path": str(path.relative_to(root)),
         "size_bytes": stat.st_size,
-        "modified_time_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        "modified_time_utc": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
         "format_guess": classify_name(path.name),
         "magic": sniff_magic(path),
     }
