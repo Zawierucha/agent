@@ -6,20 +6,25 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import anndata as ad
 import duckdb
+import h5py
 import numpy as np
-import pandas as pd
-from scipy import sparse
-
 from adapters import load_adapters
 from adapters.base import AdapterContext, LoadCandidate
+from scipy import sparse
+
+_TOOL_IMPORT_ROOT = Path(__file__).resolve().parents[2]
+if str(_TOOL_IMPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TOOL_IMPORT_ROOT))
+from tools.sc_dataset.geo_anndata_audit import verify_h5ad
 
 VERSION = "0.1.0"
 DEFAULT_DB = Path("data/geo.duckdb")
@@ -35,7 +40,7 @@ def read_json(path: Path, label: str) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Cannot read {label} {path}: {exc}") from exc
     if not isinstance(value, dict):
-        raise ValueError(f"{label} must be a JSON object: {path}")
+        raise ValueError(f"{label} must be a JSON object: {path}")  # noqa: TRY004
     return value
 
 
@@ -112,7 +117,7 @@ def catalog_snapshot(db_path: Path, gse: str) -> tuple[str | None, dict[str, dic
         rows = con.execute("""
             SELECT s.gsm_id, s.organism, s.patient_id, s.timepoint, s.timepoint_value,
                    m.disease, m.tissue, m.cell_type,
-                   q.qualification, q.disease_status, q.tissue_source
+                   q.qualification, q.disease_status, q.tissue_source, s.title
             FROM geo_samples s
             LEFT JOIN geo_sample_metadata m USING (gsm_id)
             LEFT JOIN geo_sample_qualification q USING (gsm_id)
@@ -127,7 +132,7 @@ def catalog_snapshot(db_path: Path, gse: str) -> tuple[str | None, dict[str, dic
             "gsm_id": gsm, "organism": row[1], "patient_id": row[2],
             "timepoint": row[3], "timepoint_value": row[4], "disease": row[5],
             "tissue": row[6], "cell_type": row[7], "qualification": row[8],
-            "disease_status": row[9], "tissue_source": row[10],
+            "disease_status": row[9], "tissue_source": row[10], "title": row[11],
         }
     return (str(q[0]).lower() if q else None), samples, {gsm: row["qualification"] or "uncertain" for gsm, row in samples.items()}
 
@@ -155,7 +160,8 @@ def ensure_import_tables(db_path: Path) -> None:
         con.execute(schema_path.read_text(encoding="utf-8"))
         names = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
         required = {"geo_anndata_import_runs", "geo_anndata_import_files",
-                    "geo_anndata_import_attempts", "geo_anndata_import_samples"}
+                    "geo_anndata_import_attempts", "geo_anndata_import_samples",
+                    "geo_anndata_artifacts"}
         if not required.issubset(names):
             raise RuntimeError("Import history tables are missing; run geo_database.py init to apply data/schema.sql")
     finally:
@@ -223,8 +229,8 @@ def previous_successes(db_path: Path, run_id: str | None, schema: dict[str, Any]
             validate_adata(adata, schema)
             results[gsm] = {"status": "success", "adapter_name": adapter_name,
                             "output_path": str(path), "n_obs": int(n_obs or adata.n_obs),
-                            "n_vars": int(n_vars or adata.n_vars)}
-        except Exception:
+                            "n_vars": int(n_vars or adata.n_vars), "reopen_validated": True}
+        except Exception:  # noqa: BLE001, S112 - skip prior outputs that no longer validate
             continue
     return results
 
@@ -236,6 +242,240 @@ def _adapter_digest(adapter_path: str | None) -> str | None:
     if not path.is_file():
         return None
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _artifact_kind(format_guess: str | None, partition: str | None, adapter_name: str | None) -> str:
+    if format_guess in {"typed_10x_hdf5_partition", "typed_matrix_market_partition"}:
+        return {"Gene Expression": "gex_partition", "Antibody Capture": "hto_partition"}.get(partition)
+    name = (adapter_name or "").lower()
+    if "passthrough" in name or name in {"h5ad", "h5ad_adapter"}:
+        return "passthrough"
+    if "dense" in name or name.startswith("xlsx_"):
+        return "dense"
+    if format_guess in {"matrix_market_expression_matrix", "nested_10x_mtx"}:
+        return "expression"
+    return "unknown"
+
+
+def _upsert_artifact(con: duckdb.DuckDBPyConnection, artifact: dict[str, Any]) -> None:
+    existing = con.execute("""SELECT artifact_id FROM geo_anndata_artifacts
+        WHERE run_id=? AND gsm_id=? AND output_path=?""",
+        [artifact["run_id"], artifact["gsm_id"], artifact["output_path"]]).fetchone()
+    artifact_id = existing[0] if existing else artifact.get("artifact_id") or str(uuid.uuid4())
+    con.execute("""INSERT INTO geo_anndata_artifacts
+        (artifact_id,run_id,gsm_id,output_path,artifact_kind,adapter_name,adapter_version,
+         validation_status,schema_version,schema_sha256,checksum_sha256,n_obs,n_vars,created_at,validated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(run_id,gsm_id,output_path) DO UPDATE SET
+            validation_status=EXCLUDED.validation_status,
+            artifact_kind=EXCLUDED.artifact_kind,
+            checksum_sha256=EXCLUDED.checksum_sha256,
+            n_obs=EXCLUDED.n_obs,n_vars=EXCLUDED.n_vars,
+            adapter_name=EXCLUDED.adapter_name,adapter_version=EXCLUDED.adapter_version,
+            schema_version=EXCLUDED.schema_version,schema_sha256=EXCLUDED.schema_sha256,
+            validated_at=EXCLUDED.validated_at,created_at=EXCLUDED.created_at""",
+        [artifact_id, artifact["run_id"], artifact["gsm_id"], artifact["output_path"],
+         artifact.get("artifact_kind"), artifact["adapter_name"], artifact.get("adapter_version"),
+         artifact["validation_status"], artifact.get("schema_version"), artifact.get("schema_sha256"),
+         artifact.get("checksum_sha256"), artifact.get("n_obs"), artifact.get("n_vars"),
+         artifact["created_at"], artifact.get("validated_at")])
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _backfill_path(path_value: str, data_root: Path) -> Path:
+    path = Path(path_value)
+    return path if path.is_absolute() else data_root.parent.parent / path
+
+
+def _h5ad_evidence_kind(path: Path, adapter_name: str | None) -> str | None:
+    """Derive artifact_kind from evidence embedded in the .h5ad itself (uns).
+    Returns None when the file carries no kind evidence."""
+    try:
+        with h5py.File(path, "r") as handle:
+            uns = handle.get("uns")
+            if uns is None:
+                return None
+            partition = None
+            fmt = None
+            source_format = uns.get("source_format")
+            if isinstance(source_format, h5py.Group) and "feature_partition" in source_format:
+                partition = _decode_scalar(source_format["feature_partition"][()])
+            elif isinstance(source_format, h5py.Dataset):
+                fmt = _decode_scalar(source_format[()])
+            if isinstance(source_format, h5py.Group) and "format" in source_format:
+                fmt = _decode_scalar(source_format["format"][()])
+            notes = None
+            if isinstance(uns.get("harmonization_notes"), h5py.Dataset):
+                notes = _decode_scalar(uns["harmonization_notes"][()])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if partition == "Gene Expression" or (notes and "Applied typed partition Gene Expression" in notes):
+        return "gex_partition"
+    if partition == "Antibody Capture" or (notes and "Applied typed partition Antibody Capture" in notes):
+        return "hto_partition"
+    lowered = (fmt or "").casefold()
+    if "matrix market" in lowered or lowered in {"10x matrix market"}:
+        return "expression"
+    if "h5ad" in lowered:
+        return "passthrough"
+    if any(token in lowered for token in ("xlsx", "csv", "tsv", "dense")):
+        return "dense"
+    return None
+
+
+def _decode_scalar(value: object) -> str | None:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, np.ndarray) and value.shape == ():
+        return str(value.item())
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+def backfill_artifacts(db_path: Path, gse_ids: list[str] | None = None,
+                       schema_path: Path = DEFAULT_SCHEMA) -> dict[str, Any]:
+    """Independently reconcile successful import rows with on-disk H5AD files."""
+    schema, schema_hash = load_schema(Path(schema_path))
+    db_path = Path(db_path)
+    data_root = db_path.resolve().parent / "anndata"
+    normalized_gses = {str(value).upper() for value in (gse_ids or [])}
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        rows = con.execute("""SELECT s.run_id,r.gse_id,s.gsm_id,s.output_path,s.adapter_name,
+                s.n_obs,s.n_vars,r.schema_version,r.schema_sha256,s.updated_at
+            FROM geo_anndata_import_samples s JOIN geo_anndata_import_runs r USING(run_id)
+            WHERE s.status='success' ORDER BY r.gse_id,s.gsm_id,s.run_id""").fetchall()
+        attempt_paths: dict[tuple[str, str], str] = {}
+        for arow in con.execute("""SELECT run_id,gsm_id,adapter_path FROM geo_anndata_import_attempts
+                WHERE status='success' AND adapter_path IS NOT NULL
+                ORDER BY iteration_number""").fetchall():
+            attempt_paths[(str(arow[0]), str(arow[1]).upper())] = str(arow[2])
+        candidates: list[dict[str, Any]] = []
+        for row in rows:
+            run_id, gse, gsm, output_path, adapter_name, n_obs, n_vars, schema_version, run_schema_hash, sample_updated_at = row
+            gse, gsm = str(gse).upper(), str(gsm).upper()
+            if normalized_gses and gse not in normalized_gses:
+                continue
+            expected = _backfill_path(str(output_path), data_root) if output_path else None
+            files = {expected} if expected and expected.is_file() else set()
+            dataset_dir = data_root / gse
+            if dataset_dir.is_dir():
+                files.update(path for path in dataset_dir.rglob("*.h5ad")
+                             if path.is_file() and re.search(rf"(?<![A-Z0-9]){re.escape(gsm)}(?![0-9])",
+                                                             path.stem.upper()))
+            # Import attempts retain only a path, not a historical content hash;
+            # current file bytes cannot establish which adapter revision ran then.
+            version = None
+            report_candidates = [data_root / gse / "anndata_import_report.json"]
+            report_record: dict[str, Any] = {}
+            for report_path in report_candidates:
+                report = None
+                try:
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    pass
+                if isinstance(report, dict) and isinstance(report.get("sample_results"), dict):
+                    value = report["sample_results"].get(gsm, {})
+                    if isinstance(value, dict):
+                        report_record = value
+                        break
+            if not files:
+                candidates.append({"run_id": run_id, "gse_id": gse, "gsm_id": gsm,
+                    "output_path": str(output_path) if output_path else None, "adapter_name": adapter_name,
+                    "adapter_version": version, "schema_version": schema_version,
+                    "schema_sha256": run_schema_hash, "n_obs": n_obs, "n_vars": n_vars,
+                    "missing": True, "report": report_record})
+            else:
+                for path in sorted(files):
+                    try:
+                        relative = path.resolve().relative_to(data_root.parent.parent.resolve()).as_posix()
+                    except ValueError:
+                        relative = str(path)
+                    candidates.append({"run_id": run_id, "gse_id": gse, "gsm_id": gsm,
+                        "path": path, "output_path": relative, "adapter_name": adapter_name or "unknown",
+                        "adapter_version": version, "schema_version": schema_version,
+                        "schema_sha256": run_schema_hash, "n_obs": n_obs, "n_vars": n_vars,
+                        "report": report_record, "sample_updated_at": sample_updated_at,
+                        "adapter_path": attempt_paths.get((str(run_id), gsm))})
+    finally:
+        con.close()
+
+    checked: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    for item in candidates:
+        if item.get("missing"):
+            issues.append({"code": "missing_file", "run_id": item["run_id"], "gsm_id": item["gsm_id"],
+                           "output_path": item.get("output_path"), "detail": "successful sample output is missing"})
+            checked.append({"run_id": item["run_id"], "gsm_id": item["gsm_id"],
+                            "output_path": item.get("output_path"), "validation_status": "missing"})
+            continue
+        path = item["path"]
+        try:
+            validation = verify_h5ad(path, schema, schema_hash, item["gse_id"], None, None)
+            if not isinstance(validation, tuple) or len(validation) != 3:
+                raise ValueError("audit validator returned an incomplete result")
+            checks, n_obs, n_vars = validation
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            checks, n_obs, n_vars = ([{"check": "h5ad_structure", "ok": False,
+                                      "detail": f"{type(exc).__name__}: {exc}"}], None, None)
+        valid = bool(checks) and all(check["ok"] for check in checks)
+        failed = [check for check in checks if not check["ok"]]
+        artifact_kind = item["report"].get("artifact_kind") or _h5ad_evidence_kind(path, item["adapter_name"]) or (
+            _artifact_kind(item["report"].get("format_guess"), item["report"].get("partition"), item["adapter_name"])
+            if item["report"].get("format_guess") or item["report"].get("partition") else None) or "unknown"
+        if valid and artifact_kind in {"gex_partition", "hto_partition", "expression"}:
+            proven = item.get("adapter_path") and Path(item["adapter_path"]).is_file()
+            if proven:
+                sample_ts = item.get("sample_updated_at")
+                try:
+                    bound = sample_ts.timestamp() if isinstance(sample_ts, datetime) and sample_ts.tzinfo is None \
+                        else datetime.now(UTC).replace(tzinfo=None).timestamp()
+                    proven = item["adapter_path"] and os.path.getmtime(item["adapter_path"]) <= bound
+                except OSError:
+                    proven = False
+            if proven:
+                item["adapter_version"] = _adapter_digest(item["adapter_path"])
+        now = datetime.now(UTC).replace(tzinfo=None)
+        item.update({"artifact_kind": artifact_kind,
+            "validation_status": "valid" if valid else "invalid", "checksum_sha256": _file_sha256(path),
+            "n_obs": n_obs, "n_vars": n_vars, "created_at": now,
+            "validated_at": now if valid else None})
+        item["checks"] = checks
+        item["validation_errors"] = [check["check"] + ": " + check["detail"] for check in failed]
+        checked.append({"run_id": item["run_id"], "gsm_id": item["gsm_id"],
+            "output_path": item["output_path"], "validation_status": item["validation_status"],
+            "n_obs": n_obs, "n_vars": n_vars, "checks": checks})
+        if not valid:
+            issues.append({"code": "invalid_file", "run_id": item["run_id"], "gsm_id": item["gsm_id"],
+                           "output_path": item["output_path"], "detail": "; ".join(item["validation_errors"])})
+
+    ensure_import_tables(db_path)
+    writer = duckdb.connect(str(db_path))
+    try:
+        writer.execute("BEGIN TRANSACTION")
+        for item in candidates:
+            if item.get("missing"):
+                continue
+            _upsert_artifact(writer, {key: item.get(key) for key in (
+                "artifact_id", "run_id", "gsm_id", "output_path", "artifact_kind", "adapter_name",
+                "adapter_version", "validation_status", "schema_version", "schema_sha256",
+                "checksum_sha256", "n_obs", "n_vars", "created_at", "validated_at")})
+        writer.execute("COMMIT")
+    except Exception:
+        writer.execute("ROLLBACK")
+        raise
+    finally:
+        writer.close()
+    valid_count = sum(item.get("validation_status") == "valid" for item in checked)
+    invalid_count = sum(item.get("validation_status") == "invalid" for item in checked)
+    missing_count = sum(item.get("validation_status") == "missing" for item in checked)
+    return {"valid": valid_count, "invalid": invalid_count, "missing": missing_count,
+            "files": checked, "issues": issues, "exit_code": 1 if issues else 0}
 
 
 def _write_sample(adata: ad.AnnData, path: Path, schema: dict[str, Any]) -> None:
@@ -337,6 +577,33 @@ def persist_results(db_path: Path, run_id: str, iteration: int, max_iterations: 
                   attempt["status"], attempt.get("error_category"), attempt.get("error"),
                   attempt.get("adapter_path"), attempt["started_at"]])
 
+        run_schema = con.execute("SELECT schema_version,schema_sha256 FROM geo_anndata_import_runs WHERE run_id=?", [run_id]).fetchone()
+        for gsm in sorted(successes):
+            result = sample_results[gsm]
+            if not result.get("reopen_validated"):
+                continue
+            stored_path = result.get("output_path")
+            path = Path(stored_path) if stored_path else None
+            if path is None or not path.is_file():
+                continue
+            evidence_attempt = next((item for item in reversed(adapters_used)
+                                     if item.get("gsm_id") == gsm and item.get("status") == "success"), None)
+            adapter_name = result.get("adapter_name") or (evidence_attempt or {}).get("adapter_name") or "unknown"
+            adapter_path = (evidence_attempt or {}).get("adapter_path")
+            adapter_version = (evidence_attempt or {}).get("adapter_version")
+            if adapter_version is None and adapter_path:
+                adapter_version = _adapter_digest(adapter_path)
+            now = datetime.now(UTC).replace(tzinfo=None)
+            _upsert_artifact(con, {"run_id": run_id, "gsm_id": gsm,
+                "output_path": stored_path,
+                "artifact_kind": result.get("artifact_kind") or _artifact_kind(
+                    result.get("format_guess"), result.get("partition"), adapter_name),
+                "adapter_name": adapter_name, "adapter_version": adapter_version,
+                "validation_status": "valid", "schema_version": run_schema[0] if run_schema else None,
+                "schema_sha256": run_schema[1] if run_schema else None,
+                "checksum_sha256": _file_sha256(path), "n_obs": result.get("n_obs"),
+                "n_vars": result.get("n_vars"), "created_at": now, "validated_at": now})
+
         loaded = len(successes)
         pending = len(awaiting)
         unresolved = len(include_gsms - successes)
@@ -366,7 +633,7 @@ def persist_results(db_path: Path, run_id: str, iteration: int, max_iterations: 
             SET status=?,summary_json=?,last_error=?,completed_at=?
             WHERE run_id=?
         """, [status, json.dumps(summary), fatal_error,
-              datetime.now(timezone.utc).replace(tzinfo=None) if status in TERMINAL_STATUSES | {"failed"} else None,
+              datetime.now(UTC).replace(tzinfo=None) if status in TERMINAL_STATUSES | {"failed"} else None,
               run_id])
         con.execute("COMMIT")
         return {"run_id": run_id, "iteration": iteration, "status": status, **summary,
@@ -431,7 +698,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     for adapter in adapters:
         try:
             found = list(adapter.discover(context))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - adapter discovery is isolated per plugin
             discovery_errors.append({"adapter": adapter.name, "error": f"{type(exc).__name__}: {exc}"})
             continue
         for candidate in found:
@@ -466,24 +733,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         "source_relative_path": candidate.source_relative_path, "gsm_id": gsm, "adapter_name": adapter_name,
                         "status": "ambiguous_candidates", "error_category": "ambiguous_mapping",
                         "error": f"Adapter found {len(adapter_candidates)} candidates for {gsm}; refusing to choose.",
-                        "adapter_path": adapter_paths.get(adapter_name), "started_at": datetime.now(timezone.utc).replace(tzinfo=None)})
+                        "adapter_path": adapter_paths.get(adapter_name), "started_at": datetime.now(UTC).replace(tzinfo=None)})
                 continue
             candidate = adapter_candidates[0][1]
-            started = datetime.now(timezone.utc).replace(tzinfo=None)
+            started = datetime.now(UTC).replace(tzinfo=None)
             try:
                 adata = adapter.load(context, candidate)
                 validate_adata(adata, schema)
                 output_path = output_dir / f"{gsm}.h5ad"
                 _write_sample(adata, output_path, schema)
                 sample_results[gsm] = {"status": "success", "adapter_name": adapter_name,
-                    "output_path": str(output_path), "n_obs": adata.n_obs, "n_vars": adata.n_vars}
+                    "output_path": str(output_path), "n_obs": adata.n_obs, "n_vars": adata.n_vars,
+                    "reopen_validated": True, "format_guess": candidate.format_guess,
+                    "partition": candidate.components.get("partition")}
                 attempts.append({"source_path": str(candidate.source_path.resolve()),
                     "source_relative_path": candidate.source_relative_path, "gsm_id": gsm, "adapter_name": adapter_name,
-                    "status": "success", "adapter_path": adapter_paths.get(adapter_name), "started_at": started})
+                    "status": "success", "adapter_path": adapter_paths.get(adapter_name),
+                    "adapter_version": _adapter_digest(adapter_paths.get(adapter_name)),
+                    "started_at": started})
                 adapter_source_status.setdefault(str(candidate.source_path.resolve()), []).append({"status": "success", "adapter_name": adapter_name})
                 succeeded = True
                 break
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate source/adapter failures per sample
                 error = f"{type(exc).__name__}: {exc}"
                 sample_results[gsm] = {"status": "failed", "adapter_name": adapter_name,
                     "error_category": "read_or_validation_error", "error": error}
@@ -498,7 +769,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             sample_results[gsm] = {"status": "needs_adapter", "error_category": "no_compatible_adapter",
                                    "error": "Available adapters did not produce a valid canonical AnnData object."}
 
-    for path, meta in files_meta.items():
+    for path, meta in files_meta.items():  # noqa: PERF102 - meta is intentionally available for nearby context
         if path not in adapter_source_status:
             adapter_source_status[path] = []
     result = persist_results(args.db, run_id, iteration, max_iterations, output_dir, files_meta,
@@ -530,10 +801,10 @@ def re_full_gse(value: str) -> bool:
     return re.fullmatch(r"GSE\d+", value) is not None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Load qualified GEO samples into canonical AnnData using registered adapters")
-    parser.add_argument("--gse", required=True)
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--gse", action="append", default=[])
+    parser.add_argument("--db", type=Path)
     parser.add_argument("--download-root", type=Path, default=DEFAULT_DOWNLOAD_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
@@ -541,8 +812,20 @@ def main() -> int:
     parser.add_argument("--max-iterations", type=int, default=10)
     parser.add_argument("--adapter", help="Restrict this iteration to a specific registered adapter")
     parser.add_argument("--pretty", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--backfill-artifacts", action="store_true")
+    args = parser.parse_args(argv)
     try:
+        if args.backfill_artifacts:
+            if args.db is None:
+                raise ValueError("--backfill-artifacts requires --db")
+            result = backfill_artifacts(args.db, args.gse or None, args.schema)
+            print(json.dumps({"tool": "geo_anndata_load", "backfill": result},
+                             ensure_ascii=False, indent=2 if args.pretty else None))
+            return int(result["exit_code"])
+        if len(args.gse) != 1:
+            raise ValueError("provide exactly one --gse for loading")
+        args.gse = args.gse[0]
+        args.db = args.db or DEFAULT_DB
         if not 1 <= args.max_iterations <= 10:
             raise ValueError("--max-iterations must be between 1 and 10")
         result = run(args)

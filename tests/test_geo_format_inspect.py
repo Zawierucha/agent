@@ -7,7 +7,6 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
-
 from tools.sc_dataset import geo_format_inspect as inspector
 
 
@@ -57,6 +56,53 @@ def test_group_10x_candidates_keeps_samples_separate_by_archive() -> None:
     groups = inspector.group_10x_candidates(items)
     assert len(groups) == 2
     assert sum(item["complete_standard_10x_triplet"] for item in groups) == 1
+
+
+def test_group_10x_candidates_groups_bare_triplet_in_archive_by_archive_stem() -> None:
+    items = [
+        {"name": "GSE_12345_sample.tar.gz::barcodes.tsv.gz"},
+        {"name": "GSE_12345_sample.tar.gz::features.tsv.gz"},
+        {"name": "GSE_12345_sample.tar.gz::matrix.mtx.gz"},
+    ]
+
+    groups = inspector.group_10x_candidates(items)
+
+    assert len(groups) == 1
+    assert groups[0]["sample_or_bundle_prefix"] == "sample"
+    assert groups[0]["complete_standard_10x_triplet"] is True
+    assert groups[0]["bare_member_names"] is True
+
+
+def test_group_10x_candidates_prefixed_group_wins_over_bare_triplet() -> None:
+    items = [
+        {"name": "sample.tar.gz::GSM1_barcodes.tsv.gz"},
+        {"name": "sample.tar.gz::GSM1_features.tsv.gz"},
+        {"name": "sample.tar.gz::GSM1_matrix.mtx.gz"},
+        {"name": "sample.tar.gz::barcodes.tsv.gz"},
+        {"name": "sample.tar.gz::features.tsv.gz"},
+        {"name": "sample.tar.gz::matrix.mtx.gz"},
+    ]
+
+    groups = inspector.group_10x_candidates(items)
+
+    assert len(groups) == 1
+    assert groups[0]["sample_or_bundle_prefix"] == "GSM1"
+    assert groups[0].get("bare_member_names") is not True
+
+
+def test_group_10x_candidates_groups_loose_bare_triplet_by_own_stem() -> None:
+    items = [
+        {"name": "nested/matrix.mtx.gz"},
+        {"name": "nested/barcodes.tsv.gz"},
+        {"name": "nested/features.tsv.gz"},
+    ]
+
+    groups = inspector.group_10x_candidates(items)
+
+    assert len(groups) == 1
+    assert groups[0]["sample_or_bundle_prefix"] == "matrix"
+    assert groups[0]["complete_standard_10x_triplet"] is True
+    assert groups[0]["bare_member_names"] is False
 
 
 def test_inspect_archive_lists_tar_members_without_extracting(tmp_path: Path) -> None:
