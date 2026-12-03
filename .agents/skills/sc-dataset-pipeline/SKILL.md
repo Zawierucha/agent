@@ -1,7 +1,7 @@
 ---
 name: sc-dataset-pipeline
 description: Run the gated GEO pipeline - search to sealed registration.
-version: 0.2.1
+version: 0.3.0
 author: Piotr Zawierucha, Hermes Agent
 license: MIT
 platforms: [linux]
@@ -16,7 +16,8 @@ metadata:
 Authoritative, versioned orchestration contract for the GEO single-cell
 pipeline in this repository. It is the source of truth for stage ORDER and
 GATES; domain rules live in the component skills (`sc-dataset-search`,
-`sc-dataset-qualification`, `sc-dataset-database`, `sc-dataset-audit`).
+`sc-dataset-qualification`, `sc-dataset-database`, `sc-dataset-audit`,
+`sc-dataset-anndata-ingestion`, `sc-dataset-cell-annotation`).
 The external profile skill `geo-dataset-production-pipeline` must mirror
 this file, never contradict it.
 
@@ -105,11 +106,51 @@ this pipeline, never a manually invoked add-on. Domain rules live in
     unresolved list, and proof the production DB stayed read-only (md5
     before/after). A stage never ends on "the loader said success".
 
+## Cell-type annotation stage (steps 20-22, optional, skippable)
+
+Downstream of the ingestion loop; consumes ONLY artifacts the ingestion audit
+validated. The detailed procedure belongs to `sc-dataset-cell-annotation` —
+this contract only orchestrates it, like every other component stage.
+
+20. **annotation preconditions** — targets are rows in `geo_anndata_artifacts`
+    with `validation_status='valid'` (never annotate an unvalidated or
+    contract-drifted file; never re-run the ingestion loop's gates here).
+    Models come exclusively from the user-mounted `CELLTYPIST_FOLDER`; the
+    pipeline never downloads models and never installs dependencies. Skip
+    rules: if annotation is disabled for the run (`annotation` dependency
+    group not installed, or an explicit user directive), record
+    `skipped: annotation` in the stage report with the reason and proceed —
+    the ingestion stage results stand.
+    Per file: an existing output whose recorded
+    `uns.cell_annotation.input_sha256` matches the current artifact checksum
+    counts as done (no repeated work; the tool refuses overwrite —
+    `E_OUTPUT_EXISTS` without `--force` — and rejects inputs whose
+    `cell_type` is already filled, so annotation runs once per canonical
+    file).
+21. **annotation** — per target file run (or delegate to
+    `sc-dataset-cell-annotation`):
+    `uv run python .agents/tools/sc_dataset/geo_anndata_annotate.py --input <validated.h5ad> --output data/annotated/<GSE>/<GSM>.annotated.h5ad --model <mounted-model-name> --confidence-threshold 0.5 --report data/reports/<stage>/annotation_<GSM>.json`
+    (models come from `$CELLTYPIST_FOLDER/data/models` or `--model-folder`;
+    `--list-models` inventories them offline).
+    Annotated files are separate outputs; validated ingestion artifacts in
+    `data/anndata/` are never modified in place. The tool re-validates its own
+    output against the contract (base columns + exactly the four annotation
+    columns, X byte-equal) before reporting `success`.
+22. **annotation report** — aggregate the tool JSONs into the stage report:
+    per file status (`success` / `already_annotated` / `skipped` / error
+    code), model used, thresholds, `n_low_confidence`, contract recheck
+    results. Errors (`E_CELLYPIST_MISSING`, `E_MODEL_MISSING`,
+    `E_MODEL_INVALID`, `E_INPUT_INVALID`, `E_MATRIX_SEMANTICS`,
+    `E_ANNOTATION_FAILED`, `E_OUTPUT_INVALID`) are reported to the
+    orchestrator per file and never retro-block ingestion; remaining
+    datasets' coverage is stated explicitly.
+
 ## Hard prohibitions
 - Never rewrite first-pass qualification rows from the review stage; review is append-only (`geo_review_decisions`).
 - Never hand-edit `geo_anndata_import_*` rows or fabricate GSM<->file mappings to close the ingestion loop; status changes happen only through a loader run.
 - Never skip step 15 because the loader validated at write time; the audit is the independent gate.
 - Never close an ingestion stage on a `needs_adapter`/`no_matching_adapter` row alone: without a review artifact recording the executed missing-adapter procedure (or an external-workflow verdict), the stage stays open.
+- Never annotate an unvalidated or contract-drifted `.h5ad`, never modify a validated ingestion artifact in place, and never let the pipeline download CellTypist models or install dependencies.
 - Never write `/workspace/data/geo.duckdb` outside an explicitly approved
   production run; tests use temp DBs only.
 - Never reorder steps 7–9; the grant (not the preflight invocation) is the

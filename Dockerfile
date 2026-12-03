@@ -1,7 +1,7 @@
 FROM nousresearch/hermes-agent:latest
 
 USER root
- 
+
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 COPY pyproject.toml uv.lock /tmp/hermes-work/
@@ -21,5 +21,7 @@ RUN uv pip install \
 RUN rm -rf /tmp/hermes-work /tmp/hermes-requirements.txt
 
 WORKDIR /opt/hermes
+
+ENV CELLTYPIST_FOLDER=/workspace/celltypist_models
 
 USER hermes
